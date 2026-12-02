@@ -129,7 +129,7 @@
 <body>
 <div id="gate"><div class="gatebox">
   <div class="gl">White Bay Villas</div>
-  <div class="gs">Outbound Performance · staff access</div>
+  <div class="gs">Outbound Performance · enter your access code</div>
   <input id="gatepw" type="password" placeholder="Password" autocomplete="current-password">
   <button id="gatebtn">Unlock</button>
   <div id="gateerr"></div>
@@ -281,8 +281,63 @@ const DATA={
 //  Data flow: QUO  ->  n8n  ->  Supabase.interactions  ->  here
 // ============================================================
 const CFG={ url:'https://hpobuszmkdibaznmufxc.supabase.co', anonKey:null };
+// Publishable key (same as wbv-leads-dashboard). Used only as apikey for Auth + RPC.
+const PUBLISHABLE_KEY="sb_publishable_cly2dzYEaEPkgS760hz8SA_BBbe_mtG";
+const VIEWER_EMAIL="outbound-viewer@bofilltech.com"; // fixed, non-secret; typed gate password = passphrase
+const SS_KEY="wbv_hpob_session_outbound"; // separate from leads-dashboard wbv_session
 const ENC={ct:"ekvnZewRxQdt3OExkuxPNiyiO3Y0L93McKklUqdt9Cqobktcsj2G+l/KupMAK/r7L0AVkrKKVKqavMzGHLhsYA9ZMhQwdDofC/7LLBA7gRLG5tNmoBtI25JjPeiba5SEaPLUcWojZQZeu8l9LU94TGl2sLSkuWJmO/VtstUcNjx137qMvyDnLASQB6apMVsTfwUX09Vx83MqY9vO/gHQb8wYQumCnBS2zoiSlUAzzmkvdWBvpqU1zs3Gu3Iv3hJJSiQL9pRrjrtdmpJuDG/qBv0JVpzPkS2a7++bNBGTNyA=",salt:"JtbJ5GFQ2RrSgf/f+pYMpw==",iv:"HaYUAXBv7BNO7JYz",iters:310000};
 let LIVE = false;
+let AUTH_MODE = false; // true when signed in as the viewer (RPC path)
+
+function session(){ try { return JSON.parse(localStorage.getItem(SS_KEY)); } catch(e){ return null; } }
+function setSession(s){
+  if(!s.expires_at) s.expires_at = Math.floor(Date.now()/1000) + (s.expires_in||3600);
+  localStorage.setItem(SS_KEY, JSON.stringify(s));
+}
+function clearSession(){ try { localStorage.removeItem(SS_KEY); } catch(e){} }
+function fresh(s){ return !!(s && s.access_token && s.expires_at && s.expires_at*1000 > Date.now()+30000); }
+function hasSession(){ const s=session(); return !!(s && s.refresh_token); }
+
+async function signIn(password){
+  const r=await fetch(CFG.url+"/auth/v1/token?grant_type=password",{
+    method:"POST",
+    headers:{apikey:PUBLISHABLE_KEY,"Content-Type":"application/json"},
+    body:JSON.stringify({email:VIEWER_EMAIL,password})
+  });
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.error_description||d.msg||d.message||"Sign-in failed");
+  setSession(d); return d;
+}
+async function refresh(){
+  const s=session(); if(!s||!s.refresh_token) throw new Error("no session");
+  const r=await fetch(CFG.url+"/auth/v1/token?grant_type=refresh_token",{
+    method:"POST",
+    headers:{apikey:PUBLISHABLE_KEY,"Content-Type":"application/json"},
+    body:JSON.stringify({refresh_token:s.refresh_token})
+  });
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){ clearSession(); throw new Error("refresh failed"); }
+  setSession(d); return d;
+}
+async function accessToken(){
+  let s=session(); if(!s) return null;
+  if(fresh(s)) return s.access_token;
+  try { return (await refresh()).access_token; } catch(e){ return null; }
+}
+async function rpc(fn, body){
+  let tok=await accessToken();
+  if(!tok) throw new Error("Session expired — unlock again.");
+  const go=()=>fetch(CFG.url+"/rest/v1/rpc/"+fn,{
+    method:"POST",
+    headers:{apikey:PUBLISHABLE_KEY,Authorization:"Bearer "+tok,"Content-Type":"application/json"},
+    body:JSON.stringify(body||{})
+  });
+  let r=await go();
+  if(r.status===401){ await refresh(); tok=await accessToken(); r=await go(); }
+  if(!r.ok){ let msg=""; try{ msg=(await r.json()).message||""; }catch(_){ } throw new Error(fn+" failed "+msg); }
+  const txt=await r.text(); return txt?JSON.parse(txt):null;
+}
+
 
 let SRC=null, LIVE_LEADS=null;
 const formatHour=h=>h===0?'12a':h<12?h+'a':h===12?'12p':(h-12)+'p';
@@ -294,6 +349,10 @@ function liveRange(s,e){
   return (nm[state.period]||'')+' · '+f(s)+' – '+f(e);
 }
 async function fetchRows(s,e){
+  if(AUTH_MODE){
+    return await rpc('f_outbound_rows',{p_from:s+'T00:00:00', p_to:e+'T23:59:59.999'});
+  }
+  // TRANSITION-FALLBACK: direct REST with decrypted anon key (remove in revoke step).
   const url=`${CFG.url}/rest/v1/interactions?select=*&occurred_at=gte.${s}T00:00:00&occurred_at=lte.${e}T23:59:59.999&order=occurred_at.asc`;
   const res=await fetch(url,{headers:{apikey:CFG.anonKey,Authorization:'Bearer '+CFG.anonKey}});
   if(!res.ok)throw new Error('Supabase '+res.status);
@@ -507,10 +566,17 @@ function renderLeads(){
 document.getElementById('leadlist').addEventListener('change',async e=>{
   const cb=e.target.closest('input.lf');if(!cb)return;
   const id=cb.dataset.id,val=cb.checked;const lead=cb.closest('.lead'),lab=cb.closest('.lfollow');
-  if(!id||!CFG.anonKey){cb.checked=!val;return;}
+  if(!id||(!AUTH_MODE && !CFG.anonKey)){cb.checked=!val;return;}
   lead.classList.toggle('isdone',val);lab.classList.toggle('done',val);
   if(LIVE_LEADS){const L=LIVE_LEADS.find(x=>x.id===id);if(L)L.followed=val;}
-  try{const r=await fetch(CFG.url+'/rest/v1/interactions?quo_id=eq.'+encodeURIComponent(id),{method:'PATCH',headers:{'apikey':CFG.anonKey,'Authorization':'Bearer '+CFG.anonKey,'Content-Type':'application/json','Prefer':'return=minimal'},body:JSON.stringify({followed_up:val,followed_up_at:val?new Date().toISOString():null})});if(!r.ok)throw new Error(r.status);}
+  try{
+    if(AUTH_MODE){ await rpc('f_set_followed_up',{p_quo_id:id,p_val:val}); }
+    else {
+      // TRANSITION-FALLBACK: direct PATCH with decrypted anon key (remove in revoke step).
+      const r=await fetch(CFG.url+'/rest/v1/interactions?quo_id=eq.'+encodeURIComponent(id),{method:'PATCH',headers:{'apikey':CFG.anonKey,'Authorization':'Bearer '+CFG.anonKey,'Content-Type':'application/json','Prefer':'return=minimal'},body:JSON.stringify({followed_up:val,followed_up_at:val?new Date().toISOString():null})});
+      if(!r.ok)throw new Error(r.status);
+    }
+  }
   catch(err){cb.checked=!val;lead.classList.toggle('isdone',!val);lab.classList.toggle('done',!val);if(LIVE_LEADS){const L=LIVE_LEADS.find(x=>x.id===id);if(L)L.followed=!val;}alert('Could not save the follow-up status. Please try again.');}
 });
 document.getElementById('leadbar').addEventListener('click',e=>{
@@ -518,11 +584,35 @@ document.getElementById('leadbar').addEventListener('click',e=>{
 });
 
 (function(){const iso=d=>d.toISOString().slice(0,10);const now=new Date();const back=new Date(now);back.setDate(back.getDate()-29);const f=document.getElementById('from'),t=document.getElementById('to');if(f){f.max=iso(now);f.value=iso(back);}if(t){t.max=iso(now);t.value=iso(now);}})();
-async function unlock(pw){const b=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));const bk=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b(ENC.salt),iterations:ENC.iters,hash:'SHA-256'},bk,{name:'AES-GCM',length:256},false,['decrypt']);const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:b(ENC.iv)},key,b(ENC.ct));return new TextDecoder().decode(pt);}
-async function tryUnlock(){const e=document.getElementById('gateerr');e.textContent='Checking…';try{const k=await unlock(document.getElementById('gatepw').value);if(!/^eyJ/.test(k))throw 0;CFG.anonKey=k;LIVE=true;document.getElementById('gate').style.display='none';render();}catch(err){e.textContent='Incorrect password';}}
+async function unlockBlob(pw){
+  // TRANSITION-FALLBACK helper: decrypt the embedded anon JWT (remove in revoke step).
+  const b=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+  const bk=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);
+  const key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b(ENC.salt),iterations:ENC.iters,hash:'SHA-256'},bk,{name:'AES-GCM',length:256},false,['decrypt']);
+  const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:b(ENC.iv)},key,b(ENC.ct));
+  return new TextDecoder().decode(pt);
+}
+function enterApp(){ LIVE=true; document.getElementById('gate').style.display='none'; render(); }
+async function tryUnlock(){
+  const e=document.getElementById('gateerr'); e.textContent='Checking…';
+  const pw=document.getElementById('gatepw').value;
+  // Real gate: Supabase Auth as the shared viewer (typed code = passphrase).
+  try{
+    await signIn(pw);
+    AUTH_MODE=true; CFG.anonKey=null; enterApp(); return;
+  }catch(err){ /* fall through to TRANSITION-FALLBACK */ }
+  // TRANSITION-FALLBACK: old password-decrypts-blob path (remove after revoke).
+  try{
+    const k=await unlockBlob(pw);
+    if(!/^eyJ/.test(k)) throw 0;
+    AUTH_MODE=false; CFG.anonKey=k; enterApp();
+  }catch(err){ e.textContent='Incorrect password'; }
+}
 document.getElementById('gatebtn').addEventListener('click',tryUnlock);
 document.getElementById('gatepw').addEventListener('keydown',e=>{if(e.key==='Enter')tryUnlock();});
 document.getElementById('gatepw').focus();
+// Already signed in on this browser: skip the gate (RPC path).
+(async()=>{ if(hasSession()){ try{ await accessToken(); AUTH_MODE=true; enterApp(); }catch(e){ clearSession(); } } })();
 </script>
 </body>
 </html>
